@@ -20,7 +20,7 @@ public class Main extends Activity {
     LinearLayout page, entry, room, people;
     EditText name;
     TextView state, count;
-    Button mic;
+    Button mic,hold,mode,overlay; TextView pop;
     String lastRoster;
     int dp(int value){return Math.round(getResources().getDisplayMetrics().density*value);}
     GradientDrawable fill(int color){
@@ -56,6 +56,12 @@ public class Main extends Activity {
         button(entry,"Odaya gir",true).setOnClickListener(v->join(true));
         room=column(); page.addView(room); label(room,"Sürüş odası",28); count=label(room,"",18);
         people=column(); room.addView(people);
+        pop=label(room,"",18);pop.setTextColor(GOLD);
+        mode=button(room,"",false);mode.setOnClickListener(v->{if(Ride.current!=null)Ride.current.setMode(!Ride.ptt);});
+        hold=button(room,"Basılı tut ve konuş",true);
+        hold.setOnTouchListener((v,e)->Ride.current!=null && Ride.current.touch(e,"room"));
+        overlay=button(room,"Yüzen düğme iznini aç",false);
+        overlay.setOnClickListener(v->startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName()))));
         mic=button(room,"Mikrofonu kapat",true); mic.setOnClickListener(v->Ride.muted=!Ride.muted);
         button(room,"Odadan çık",false).setOnClickListener(v->stopService(new Intent(this,Ride.class)));
         state=label(page,"",16);
@@ -90,8 +96,12 @@ public class Main extends Activity {
         state.setText(Ride.status); count.setText(Ride.names.length+" / 15");
         String key=java.util.Arrays.toString(Ride.names)+Ride.speaker;
         if(!key.equals(lastRoster)){people.removeAllViews();for(String n:Ride.names)label(people,n+(n.equals(Ride.speaker)?"   •   Konuşuyor":""),20);lastRoster=key;}
+        mode.setText(Ride.ptt?"Bas-konuş  •  Sürekli moda geç":"Sürekli  •  Bas-konuşa geç");
+        mic.setVisibility(Ride.ptt?View.GONE:View.VISIBLE);hold.setVisibility(Ride.ptt?View.VISIBLE:View.GONE);
+        overlay.setVisibility(!Settings.canDrawOverlays(Main.this)?View.VISIBLE:View.GONE);
+        pop.setText(Ride.notice);pop.setVisibility((Ride.notice.isEmpty()||Settings.canDrawOverlays(Main.this))?View.GONE:View.VISIBLE);
         mic.setText(Ride.muted?"Mikrofonu aç":"Mikrofonu kapat");timer.postDelayed(this,250);
     }};
     protected void onResume(){super.onResume();Ride.visible=true;timer.post(refresh);}
-    protected void onPause(){Ride.visible=false;timer.removeCallbacks(refresh);super.onPause();}
+    protected void onPause(){Ride.visible=false;if(Ride.current!=null)Ride.current.release("room");timer.removeCallbacks(refresh);super.onPause();}
 }

@@ -23,6 +23,16 @@ public class Ride extends Service {
     static volatile String status="",speaker="";
     static volatile String[] names={};
     static volatile boolean running,visible,muted;
+    static Ride current;
+    static boolean ptt;
+    static String notice="";
+    final ArrayDeque<String> notices=new ArrayDeque<>();
+    long noticeUntil;
+    final String visit=UUID.randomUUID().toString();
+    String holder="";
+    boolean listening, wasLost;
+    AudioFocusRequest musicFocus;
+    FloatingTalk floating;
     static final int RATE=24000, FRAME=960;
     static final String URL="wss://yolinterkom.onrender.com/v2/ride?name=";
     final Handler main=new Handler(Looper.getMainLooper());
@@ -50,7 +60,8 @@ public class Ride extends Service {
         if(i==null || "leave".equals(i.getAction())){stopSelf();return START_NOT_STICKY;}
         if(running)return START_NOT_STICKY;
         nickname=i.getStringExtra("name"); if(nickname==null){stopSelf();return START_NOT_STICKY;}
-        running=true;muted=false;status="Odaya bağlanılıyor…";
+        current=this;running=true;muted=false;ptt=getSharedPreferences("ptt",0).getBoolean("enabled",false);
+        floating=new FloatingTalk(this);notice="";status="Odaya bağlanılıyor…";
         NotificationManager nm=getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("ride","Sürüş odası",NotificationManager.IMPORTANCE_LOW));
         PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,Main.class),PendingIntent.FLAG_IMMUTABLE);
@@ -66,15 +77,25 @@ public class Ride extends Service {
     }
     void connect(){
         if(!running)return;
-        socket=client.newWebSocket(new Request.Builder().url(URL+Uri.encode(nickname)).build(),new WebSocketListener(){
+        socket=client.newWebSocket(new Request.Builder().url(URL+Uri.encode(nickname)).header("X-Ride-Session",visit).build(),new WebSocketListener(){
             public void onMessage(WebSocket ws,String body){main.post(()->{
                 if(socket!=ws)return;
                 try{
                     JSONObject j=new JSONObject(body);
+                    if(j.has("presence")){
+                        String n=j.getString("name");
+                        switch(j.getString("presence")){
+                            case "join":notices.add(n+" bağlandı");break;
+                            case "leave":notices.add(n+" ayrıldı");break;
+                            case "lost":notices.add(n+" bağlantısı kesildi");break;
+                            case "back":notices.add(n+" yeniden bağlandı");break;
+                        }
+                    }
                     if(j.has("self"))self=j.getString("self");
                     if(j.has("members")){
                         JSONArray a=j.getJSONArray("members");roster.clear();
                         for(int i=0;i<a.length();i++){JSONObject r=a.getJSONObject(i);roster.put(r.getString("id"),r.getString("name"));}
+                        if(!connected && wasLost){notices.add(nickname+" yeniden bağlandı");wasLost=false;}
                         names=roster.values().toArray(new String[0]);connected=true;backoff=1;
                     }
                     if(j.has("speaker"))speakerId=j.getString("speaker");
@@ -90,7 +111,8 @@ public class Ride extends Service {
     }
     void lost(WebSocket ws,int code,String reason){
         if(!running||socket!=ws)return;
-        socket=null;connected=false;halt();names=new String[0];roster.clear();speaker="";speakerId="";
+        if(connected){notices.add(nickname+" bağlantısı kesildi");wasLost=true;}
+        socket=null;connected=false;cancelHold();halt();names=new String[0];roster.clear();speaker="";speakerId="";
         if(code==1008){end="Room full".equals(reason)?"Oda dolu (15/15).":"Kullanıcı adı kabul edilmedi.";stopSelf();return;}
         status="Bağlantı kesildi. Tekrar bağlanılıyor…";main.postDelayed(this::connect,backoff*1000L);backoff=Math.min(backoff*2,16);
     }
@@ -99,13 +121,50 @@ public class Ride extends Service {
         if(!running)return;
         paused=cellCall || (calls!=null && calls.isInCall()) || audio.getMode()==AudioManager.MODE_IN_CALL;
         if(connected){
-            if(paused){halt();status="Telefon görüşmesi • interkom sessizde";}
-            else if(!streaming){
-                streaming=true;audio.setMode(AudioManager.MODE_IN_COMMUNICATION);route();
-                int token=++generation;WebSocket ws=socket;sound.execute(()->stream(ws,token));status="Odaya bağlı";
+            if(paused){cancelHold();halt();status="Telefon görüşmesi • interkom sessizde";}
+            else {
+                boolean listenOnly=ptt && holder.isEmpty();
+                if(!streaming || listening!=listenOnly){
+                    halt();listening=listenOnly;streaming=true;
+                    if(!listenOnly){audio.setMode(AudioManager.MODE_IN_COMMUNICATION);route();}
+                    int token=++generation;WebSocket ws=socket;
+                    sound.execute(()->stream(ws,token,listenOnly));
+                }
+                status=listenOnly?"Dinliyorsun":ptt?"Bas-konuş etkin":"Sürekli konuşma etkin";
             }
         }
-        showBubble(!visible && connected && !paused && !speakerId.equals(self)?speaker:"");
+        long now=SystemClock.elapsedRealtime();
+        if(now>=noticeUntil){
+            notice=notices.isEmpty()?"":notices.remove();
+            noticeUntil=notice.isEmpty()?0:now+4000;
+        }
+        showBubble(!notice.isEmpty()?notice:!visible && connected && !paused && !speakerId.equals(self)?speaker:"");
+        floating.show(ptt && connected && !paused && !visible);
+    }
+    void setMode(boolean value){
+        if(ptt==value)return;
+        cancelHold();ptt=value;muted=false;
+        getSharedPreferences("ptt",0).edit().putBoolean("enabled",value).apply();update();
+    }
+    boolean touch(MotionEvent e,String source){
+        switch(e.getActionMasked()){
+            case MotionEvent.ACTION_DOWN:
+                if(!ptt || !connected || paused || !holder.isEmpty())return true;
+                AudioFocusRequest request=new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build())
+                    .setOnAudioFocusChangeListener(change->{if(change<0)release(source);},main).build();
+                if(audio.requestAudioFocus(request)==AudioManager.AUDIOFOCUS_REQUEST_GRANTED){
+                    musicFocus=request;holder=source;update();
+                }
+                break;
+            case MotionEvent.ACTION_CANCEL:case MotionEvent.ACTION_UP:case MotionEvent.ACTION_POINTER_UP:release(source);break;
+        }
+        return true;
+    }
+    void release(String source){if(holder.equals(source)){cancelHold();if(running)update();}}
+    void cancelHold(){
+        holder="";
+        if(musicFocus!=null){audio.abandonAudioFocusRequest(musicFocus);musicFocus=null;}
     }
     void route(){
         try{
@@ -138,18 +197,39 @@ public class Ride extends Service {
         }
         bubble.setText("◖  "+text);
     }
-    void stream(WebSocket ws,int token){
+    void stream(WebSocket ws,int token,boolean listenOnly){
         AudioRecord mic=null;AudioTrack out=null;NoiseSuppressor ns=null;AcousticEchoCanceler echo=null;
         try{
             if(generation!=token)return;
             int input=AudioFormat.CHANNEL_IN_MONO,output=AudioFormat.CHANNEL_OUT_MONO,pcm=AudioFormat.ENCODING_PCM_16BIT;
-            mic=new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,RATE,input,pcm,Math.max(FRAME*4,AudioRecord.getMinBufferSize(RATE,input,pcm)));
-            out=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+            if(!listenOnly)mic=new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION,RATE,input,pcm,Math.max(FRAME*4,AudioRecord.getMinBufferSize(RATE,input,pcm)));
+            out=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(listenOnly?AudioAttributes.USAGE_MEDIA:AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()).setAudioFormat(new AudioFormat.Builder().setEncoding(pcm)
                 .setSampleRate(RATE).setChannelMask(output).build()).setBufferSizeInBytes(Math.max(FRAME*4,AudioTrack.getMinBufferSize(RATE,output,pcm))).build();
+            if(listenOnly){
+                out.play();
+                while(generation==token){
+                    byte[] remote=incoming.poll(30,TimeUnit.MILLISECONDS);
+                    if(remote!=null && generation==token)out.write(remote,0,FRAME,AudioTrack.WRITE_BLOCKING);
+                }
+                return;
+            }
             if(NoiseSuppressor.isAvailable()){ns=NoiseSuppressor.create(mic.getAudioSessionId());if(ns!=null)ns.setEnabled(true);}
             if(AcousticEchoCanceler.isAvailable()){echo=AcousticEchoCanceler.create(mic.getAudioSessionId());if(echo!=null)echo.setEnabled(true);}
-            mic.startRecording();out.play();byte[] local=new byte[FRAME];
+            mic.startRecording();out.play();
+            if(ptt && generation==token){
+                AudioDeviceInfo expected=audio.getCommunicationDevice();
+                for(int i=0;expected!=null && expected.getType()==AudioDeviceInfo.TYPE_BLUETOOTH_SCO && generation==token && i<60;i++){
+                    AudioDeviceInfo inputDevice=mic.getRoutedDevice();
+                    if(inputDevice!=null && inputDevice.getType()==AudioDeviceInfo.TYPE_BLUETOOTH_SCO)break;
+                    Thread.sleep(20);
+                }
+                if(generation!=token)return;
+                byte[] beep=new byte[FRAME*3];
+                for(int i=0;i<beep.length/2;i++){short sample=(short)(2500*Math.sin(i*2*Math.PI*820/RATE));beep[2*i]=(byte)sample;beep[2*i+1]=(byte)(sample>>8);}
+                out.write(beep,0,beep.length,AudioTrack.WRITE_BLOCKING);
+            }
+            byte[] local=new byte[FRAME];
             while(generation==token){
                 int pos=0;
                 while(pos<FRAME && generation==token){int n=mic.read(local,pos,FRAME-pos);if(n<=0)throw new IllegalStateException();pos+=n;}
@@ -163,7 +243,7 @@ public class Ride extends Service {
         finally{if(ns!=null)ns.release();if(echo!=null)echo.release();if(mic!=null)mic.release();if(out!=null)out.release();}
     }
     public void onDestroy(){
-        running=false;connected=false;halt();main.removeCallbacksAndMessages(null);
+        running=false;current=null;connected=false;cancelHold();if(floating!=null)floating.show(false);notice="";halt();main.removeCallbacksAndMessages(null);
         if(registered){unregisterReceiver(phone);audio.unregisterAudioDeviceCallback(devices);}
         showBubble("");if(socket!=null){WebSocket ws=socket;socket=null;ws.close(1000,"Leave");}
         sound.shutdown();client.dispatcher().executorService().shutdown();if(wake!=null && wake.isHeld())wake.release();

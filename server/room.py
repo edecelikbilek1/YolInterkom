@@ -2,6 +2,8 @@
 import asyncio
 import json
 import struct
+import time
+import re
 import unicodedata
 import uuid
 from collections import deque
@@ -13,6 +15,12 @@ from websockets.exceptions import ConnectionClosed
 FRAME = struct.Struct("<480h")
 LIMIT = 15
 members = {}
+# Private per-room-visit token, never included in roster or presence messages.
+recent_losses = {}
+def presence(kind, rider, exclude=None):
+    payload = json.dumps({"presence": kind, "id": rider.id, "name": rider.name})
+    broadcast([p for p in members if p is not exclude], payload)
+
 
 
 class Rider:
@@ -33,13 +41,27 @@ async def join(peer):
     name = parse_qs(urlsplit(peer.request.path).query).get("name", [""])[0].strip()
     if not 1 <= len(name) <= 24 or any(unicodedata.category(c).startswith("C") for c in name):
         return await peer.close(1008, "Invalid name")
+    token = peer.request.headers.get("X-Ride-Session", "")
+    if not re.fullmatch(r"[0-9a-f-]{36}", token):
+        token = ""
+    now = time.monotonic()
+    for expired in [k for k,v in recent_losses.items() if now-v > 86400]:
+        recent_losses.pop(expired)
+    old = next((p for p,r in members.items() if token and r.token == token), None)
+    if old is not None:
+        previous = members.pop(old)
+        presence("lost", previous)
+        asyncio.create_task(old.close(1000, "Replaced"))
     if len(members) >= LIMIT:
         return await peer.close(1008, "Room full")
     rider = Rider(name)
+    rider.token = token
+    returned = old is not None or recent_losses.pop(token, None) is not None
     members[peer] = rider
     try:
         await peer.send(json.dumps({"self": rider.id}))
         announce()
+        presence("back" if returned else "join", rider, peer)
         async for frame in peer:
             if not isinstance(frame, bytes) or len(frame) != FRAME.size:
                 return await peer.close(1003, "Invalid audio")
@@ -47,8 +69,14 @@ async def join(peer):
     except ConnectionClosed:
         pass
     finally:
-        members.pop(peer, None)
-        announce()
+        if members.pop(peer, None) is not None:
+            if peer.close_code not in (1000, 1001, 1003, 1008):
+                if token:
+                    recent_losses[token] = time.monotonic()
+                presence("lost", rider)
+            else:
+                presence("leave", rider)
+            announce()
 
 
 async def relay():
