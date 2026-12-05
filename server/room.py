@@ -57,12 +57,17 @@ async def join(peer):
     rider = Rider(name)
     rider.token = token
     returned = old is not None or recent_losses.pop(token, None) is not None
+    intentional_leave = False
     members[peer] = rider
     try:
         await peer.send(json.dumps({"self": rider.id}))
         announce()
         presence("back" if returned else "join", rider, peer)
         async for frame in peer:
+            if frame == "leave":
+                intentional_leave = True
+                await peer.close(1000, "Leave")
+                break
             if not isinstance(frame, bytes) or len(frame) != FRAME.size:
                 return await peer.close(1003, "Invalid audio")
             rider.frames.append(frame)
@@ -70,7 +75,7 @@ async def join(peer):
         pass
     finally:
         if members.pop(peer, None) is not None:
-            if peer.close_code not in (1000, 1001, 1003, 1008):
+            if not intentional_leave and peer.close_code not in (1000, 1001, 1003, 1008):
                 if token:
                     recent_losses[token] = time.monotonic()
                 presence("lost", rider)

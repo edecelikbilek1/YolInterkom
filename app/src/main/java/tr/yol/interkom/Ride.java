@@ -245,7 +245,9 @@ public class Ride extends Service {
     public void onDestroy(){
         running=false;current=null;connected=false;cancelHold();if(floating!=null)floating.show(false);notice="";halt();main.removeCallbacksAndMessages(null);
         if(registered){unregisterReceiver(phone);audio.unregisterAudioDeviceCallback(devices);}
-        showBubble("");if(socket!=null){WebSocket ws=socket;socket=null;ws.close(1000,"Leave");}
+        showBubble("");if(socket!=null){WebSocket ws=socket;socket=null;
+            if(!ws.send("leave"))ws.cancel();
+            else new Handler(Looper.getMainLooper()).postDelayed(ws::cancel,5000);}
         sound.shutdown();client.dispatcher().executorService().shutdown();if(wake!=null && wake.isHeld())wake.release();
         names=new String[0];speaker="";status=end;super.onDestroy();
     }
