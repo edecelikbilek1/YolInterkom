@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: yolinterkom
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./server/Dockerfile
+    dockerContext: ./server
+    envVars:
+      - key: PORT
+        value: "8765"
+      - key: BIND
+        value: "0.0.0.0"
+      - key: ROOM_KEY
+        sync: false
