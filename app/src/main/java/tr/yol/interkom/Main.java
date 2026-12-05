@@ -55,6 +55,18 @@ public class Main extends Activity {
         name.setText(getPreferences(0).getString("name","")); entry.addView(name);
         button(entry,"Odaya gir",true).setOnClickListener(v->join(true));
         room=column(); page.addView(room); label(room,"Sürüş odası",28); count=label(room,"",18);
+        int volume=getSharedPreferences("ptt",0).getInt("roomVolume",100);
+        TextView volumeLabel=label(room,"Görüşme sesi  %"+volume,18);
+        SeekBar volumeBar=new SeekBar(this);volumeBar.setMax(100);volumeBar.setProgress(volume);
+        volumeBar.setContentDescription("Görüşme ses seviyesi");room.addView(volumeBar,-1,dp(48));
+        volumeBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onProgressChanged(SeekBar bar,int value,boolean user){
+                volumeLabel.setText("Görüşme sesi  %"+value);
+                if(user && Ride.current!=null)Ride.current.setRoomVolume(value);
+            }
+            public void onStartTrackingTouch(SeekBar bar){}
+            public void onStopTrackingTouch(SeekBar bar){}
+        });
         people=column(); room.addView(people);
         pop=label(room,"",18);pop.setTextColor(GOLD);
         mode=button(room,"",false);mode.setOnClickListener(v->{if(Ride.current!=null)Ride.current.setMode(!Ride.ptt);});

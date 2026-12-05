@@ -32,6 +32,37 @@ public class Ride extends Service {
     String holder="";
     boolean listening, wasLost;
     AudioFocusRequest musicFocus;
+    volatile long lastRemoteAudio;
+    volatile int roomVolume=100;
+    boolean focusBlocked;
+    void setRoomVolume(int percent){
+        roomVolume=Math.max(0, Math.min(100, percent));
+        getSharedPreferences("ptt",0).edit().putInt("roomVolume",roomVolume).apply();
+    }
+    boolean takeFocus(){
+        if(musicFocus!=null)return true;
+        if(focusBlocked)return false;
+        AudioFocusRequest request=new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setOnAudioFocusChangeListener(change->{
+                if(change<0 && musicFocus!=null){
+                    holder="";focusBlocked=true;dropFocus();update();
+                }
+            },main).build();
+        if(audio.requestAudioFocus(request)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED){focusBlocked=true;return false;}
+        musicFocus=request;return true;
+    }
+    void dropFocus(){
+        if(musicFocus!=null){audio.abandonAudioFocusRequest(musicFocus);musicFocus=null;}
+    }
+    void syncFocus(){
+        long last=lastRemoteAudio;
+        boolean remote=last!=0 && SystemClock.elapsedRealtime()-last<750 && roomVolume>0;
+        if(running && connected && !paused && ptt && (!holder.isEmpty() || remote)){
+            takeFocus();
+        }else{dropFocus();focusBlocked=false;}
+    }
     FloatingTalk floating;
     static final int RATE=24000, FRAME=960;
     static final String URL="wss://yolinterkom.onrender.com/v2/ride?name=";
@@ -61,7 +92,7 @@ public class Ride extends Service {
         if(running)return START_NOT_STICKY;
         nickname=i.getStringExtra("name"); if(nickname==null){stopSelf();return START_NOT_STICKY;}
         current=this;running=true;muted=false;ptt=getSharedPreferences("ptt",0).getBoolean("enabled",false);
-        floating=new FloatingTalk(this);notice="";status="Odaya bağlanılıyor…";
+        roomVolume=getSharedPreferences("ptt",0).getInt("roomVolume",100);floating=new FloatingTalk(this);notice="";status="Odaya bağlanılıyor…";
         NotificationManager nm=getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("ride","Sürüş odası",NotificationManager.IMPORTANCE_LOW));
         PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,Main.class),PendingIntent.FLAG_IMMUTABLE);
@@ -103,7 +134,10 @@ public class Ride extends Service {
                 }catch(JSONException e){end="Oda yanıtı okunamadı.";stopSelf();}
             });}
             public void onMessage(WebSocket ws,ByteString b){
-                if(socket==ws && streaming && b.size()==FRAME){byte[] f=b.toByteArray();if(!incoming.offer(f)){incoming.poll();incoming.offer(f);}}
+                if(socket==ws && streaming && b.size()==FRAME){long now=SystemClock.elapsedRealtime();
+                    long previous=lastRemoteAudio;lastRemoteAudio=now;
+                    if(previous==0 || now-previous>=750)main.post(()->{if(socket==ws)syncFocus();});
+                    byte[] f=b.toByteArray();if(!incoming.offer(f)){incoming.poll();incoming.offer(f);}}
             }
             public void onClosing(WebSocket ws,int code,String reason){ws.close(code,null);main.post(()->lost(ws,code,reason));}
             public void onFailure(WebSocket ws,Throwable e,Response r){main.post(()->lost(ws,0,""));}
@@ -112,7 +146,7 @@ public class Ride extends Service {
     void lost(WebSocket ws,int code,String reason){
         if(!running||socket!=ws)return;
         if(connected){notices.add(nickname+" bağlantısı kesildi");wasLost=true;}
-        socket=null;connected=false;cancelHold();halt();names=new String[0];roster.clear();speaker="";speakerId="";
+        socket=null;connected=false;lastRemoteAudio=0;dropFocus();cancelHold();halt();names=new String[0];roster.clear();speaker="";speakerId="";
         if(code==1008){end="Room full".equals(reason)?"Oda dolu (15/15).":"Kullanıcı adı kabul edilmedi.";stopSelf();return;}
         status="Bağlantı kesildi. Tekrar bağlanılıyor…";main.postDelayed(this::connect,backoff*1000L);backoff=Math.min(backoff*2,16);
     }
@@ -133,6 +167,7 @@ public class Ride extends Service {
                 status=listenOnly?"Dinliyorsun":ptt?"Bas-konuş etkin":"Sürekli konuşma etkin";
             }
         }
+        syncFocus();
         long now=SystemClock.elapsedRealtime();
         if(now>=noticeUntil){
             notice=notices.isEmpty()?"":notices.remove();
@@ -150,12 +185,7 @@ public class Ride extends Service {
         switch(e.getActionMasked()){
             case MotionEvent.ACTION_DOWN:
                 if(!ptt || !connected || paused || !holder.isEmpty())return true;
-                AudioFocusRequest request=new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).build())
-                    .setOnAudioFocusChangeListener(change->{if(change<0)release(source);},main).build();
-                if(audio.requestAudioFocus(request)==AudioManager.AUDIOFOCUS_REQUEST_GRANTED){
-                    musicFocus=request;holder=source;update();
-                }
+                if(takeFocus()){holder=source;update();}
                 break;
             case MotionEvent.ACTION_CANCEL:case MotionEvent.ACTION_UP:case MotionEvent.ACTION_POINTER_UP:release(source);break;
         }
@@ -164,7 +194,6 @@ public class Ride extends Service {
     void release(String source){if(holder.equals(source)){cancelHold();if(running)update();}}
     void cancelHold(){
         holder="";
-        if(musicFocus!=null){audio.abandonAudioFocusRequest(musicFocus);musicFocus=null;}
     }
     void route(){
         try{
@@ -206,9 +235,11 @@ public class Ride extends Service {
             out=new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder().setUsage(listenOnly?AudioAttributes.USAGE_MEDIA:AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()).setAudioFormat(new AudioFormat.Builder().setEncoding(pcm)
                 .setSampleRate(RATE).setChannelMask(output).build()).setBufferSizeInBytes(Math.max(FRAME*4,AudioTrack.getMinBufferSize(RATE,output,pcm))).build();
+            int appliedVolume=roomVolume;out.setVolume(appliedVolume/100f);
             if(listenOnly){
                 out.play();
                 while(generation==token){
+                int desired=roomVolume;if(appliedVolume!=desired){out.setVolume(desired/100f);appliedVolume=desired;}
                     byte[] remote=incoming.poll(30,TimeUnit.MILLISECONDS);
                     if(remote!=null && generation==token)out.write(remote,0,FRAME,AudioTrack.WRITE_BLOCKING);
                 }
@@ -231,6 +262,7 @@ public class Ride extends Service {
             }
             byte[] local=new byte[FRAME];
             while(generation==token){
+                int desired=roomVolume;if(appliedVolume!=desired){out.setVolume(desired/100f);appliedVolume=desired;}
                 int pos=0;
                 while(pos<FRAME && generation==token){int n=mic.read(local,pos,FRAME-pos);if(n<=0)throw new IllegalStateException();pos+=n;}
                 if(generation!=token)break;
@@ -243,7 +275,7 @@ public class Ride extends Service {
         finally{if(ns!=null)ns.release();if(echo!=null)echo.release();if(mic!=null)mic.release();if(out!=null)out.release();}
     }
     public void onDestroy(){
-        running=false;current=null;connected=false;cancelHold();if(floating!=null)floating.show(false);notice="";halt();main.removeCallbacksAndMessages(null);
+        running=false;lastRemoteAudio=0;dropFocus();current=null;connected=false;cancelHold();if(floating!=null)floating.show(false);notice="";halt();main.removeCallbacksAndMessages(null);
         if(registered){unregisterReceiver(phone);audio.unregisterAudioDeviceCallback(devices);}
         showBubble("");if(socket!=null){WebSocket ws=socket;socket=null;
             if(!ws.send("leave"))ws.cancel();
