@@ -32,7 +32,30 @@ public class Ride extends Service {
     String holder="";
     boolean listening, wasLost;
     AudioFocusRequest musicFocus;
-    volatile long lastRemoteAudio;
+    volatile long lastRemoteAudio, lastLocalVoice;
+    SoundPool cues;
+    int cueId;
+    boolean cueReady;
+    String indicatedSpeaker="";
+    void softBeep(){
+        if(!paused && cueReady && roomVolume>0){
+            float gain=0.45f*roomVolume/100f;
+            cues.play(cueId,gain,gain,1,0,1f);
+        }
+    }
+    void toggleMic(){
+        muted=!muted;
+        lastLocalVoice=0;
+        update();
+    }
+    static boolean audible(byte[] pcm){
+        long energy=0;
+        for(int i=0;i<pcm.length;i+=2){
+            int sample=(short)((pcm[i]&255)|(pcm[i+1]<<8));
+            energy+=(long)sample*sample;
+        }
+        return energy>(long)(pcm.length/2)*450*450;
+    }
     volatile int roomVolume=100;
     boolean focusBlocked;
     void setRoomVolume(int percent){
@@ -59,7 +82,8 @@ public class Ride extends Service {
     void syncFocus(){
         long last=lastRemoteAudio;
         boolean remote=last!=0 && SystemClock.elapsedRealtime()-last<750 && roomVolume>0;
-        if(running && connected && !paused && ptt && (!holder.isEmpty() || remote)){
+        boolean local=!ptt && !muted && lastLocalVoice!=0 && SystemClock.elapsedRealtime()-lastLocalVoice<750;
+        if(running && connected && !paused && (!holder.isEmpty() || remote || local)){
             takeFocus();
         }else{dropFocus();focusBlocked=false;}
     }
@@ -92,7 +116,11 @@ public class Ride extends Service {
         if(running)return START_NOT_STICKY;
         nickname=i.getStringExtra("name"); if(nickname==null){stopSelf();return START_NOT_STICKY;}
         current=this;running=true;muted=false;ptt=getSharedPreferences("ptt",0).getBoolean("enabled",false);
-        roomVolume=getSharedPreferences("ptt",0).getInt("roomVolume",100);floating=new FloatingTalk(this);notice="";status="Odaya bağlanılıyor…";
+        roomVolume=getSharedPreferences("ptt",0).getInt("roomVolume",100);cues=new SoundPool.Builder().setMaxStreams(1).setAudioAttributes(new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()).build();
+        cues.setOnLoadCompleteListener((pool,sampleId,result)->cueReady=result==0);
+        cueId=cues.load(this,R.raw.soft_notice,1);
+        floating=new FloatingTalk(this);notice="";status="Odaya bağlanılıyor…";
         NotificationManager nm=getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel("ride","Sürüş odası",NotificationManager.IMPORTANCE_LOW));
         PendingIntent open=PendingIntent.getActivity(this,0,new Intent(this,Main.class),PendingIntent.FLAG_IMMUTABLE);
@@ -169,12 +197,19 @@ public class Ride extends Service {
         }
         syncFocus();
         long now=SystemClock.elapsedRealtime();
+        boolean notify=false;
         if(now>=noticeUntil){
             notice=notices.isEmpty()?"":notices.remove();
             noticeUntil=notice.isEmpty()?0:now+4000;
+            notify=!notice.isEmpty();
         }
+        if(!speakerId.equals(indicatedSpeaker)){
+            indicatedSpeaker=speakerId;
+            notify|=!speaker.isEmpty() && !speakerId.equals(self);
+        }
+        if(notify)softBeep();
         showBubble(!notice.isEmpty()?notice:!visible && connected && !paused && !speakerId.equals(self)?speaker:"");
-        floating.show(ptt && connected && !paused && !visible);
+        floating.show(connected && !paused && !visible);
     }
     void setMode(boolean value){
         if(ptt==value)return;
@@ -208,7 +243,7 @@ public class Ride extends Service {
         }catch(SecurityException ignored){}
     }
     void halt(){
-        if(streaming){streaming=false;generation++;incoming.clear();audio.clearCommunicationDevice();audio.setMode(AudioManager.MODE_NORMAL);}
+        if(streaming){lastLocalVoice=0;streaming=false;generation++;incoming.clear();audio.clearCommunicationDevice();audio.setMode(AudioManager.MODE_NORMAL);}
     }
     void showBubble(String text){
         if(text.isEmpty()||!Settings.canDrawOverlays(this)){
@@ -268,6 +303,11 @@ public class Ride extends Service {
                 if(generation!=token)break;
                 AudioRecordingConfiguration config=mic.getActiveRecordingConfiguration();
                 if(config!=null && config.isClientSilenced()){incoming.clear();continue;}
+                if(!muted && !ptt && audible(local)){
+                    long now=SystemClock.elapsedRealtime(), old=lastLocalVoice;
+                    lastLocalVoice=now;
+                    if(old==0 || now-old>=750)main.post(()->{if(generation==token)syncFocus();});
+                }
                 if(!muted && ws.queueSize()<FRAME*8)ws.send(ByteString.of(local));
                 byte[] remote=incoming.poll();if(remote!=null)out.write(remote,0,FRAME,AudioTrack.WRITE_NON_BLOCKING);
             }
@@ -280,6 +320,7 @@ public class Ride extends Service {
         showBubble("");if(socket!=null){WebSocket ws=socket;socket=null;
             if(!ws.send("leave"))ws.cancel();
             else new Handler(Looper.getMainLooper()).postDelayed(ws::cancel,5000);}
+        if(cues!=null){cueReady=false;cues.release();}
         sound.shutdown();client.dispatcher().executorService().shutdown();if(wake!=null && wake.isHeld())wake.release();
         names=new String[0];speaker="";status=end;super.onDestroy();
     }

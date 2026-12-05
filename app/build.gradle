@@ -6,8 +6,8 @@ android {
         applicationId 'tr.yol.interkom'
         minSdk 31
         targetSdk 35
-        versionCode 5
-        versionName '0.3.2'
+        versionCode 6
+        versionName '0.3.3'
     }
 }
 dependencies { implementation 'com.squareup.okhttp3:okhttp:4.12.0' }

@@ -10,10 +10,18 @@ final class FloatingTalk {
     final Ride ride;
     final WindowManager wm;
     LinearLayout panel;
-    Button key;
+    ImageButton key;
     WindowManager.LayoutParams layout;
     FloatingTalk(Ride service){ride=service;wm=service.getSystemService(WindowManager.class);}
     int dp(int n){return Math.round(n*ride.getResources().getDisplayMetrics().density);}
+    static void icon(ImageButton key, boolean radio){
+        int image=radio?R.drawable.radio:Ride.muted?R.drawable.mic_off:R.drawable.mic_on;
+        if(!Integer.valueOf(image).equals(key.getTag())){
+            key.setImageResource(image);key.setTag(image);
+            key.setContentDescription(radio?"Basılı tut ve konuş":Ride.muted?"Mikrofonu aç":"Mikrofonu kapat");
+        }
+    }
+    void updateIcon(){icon(key,Ride.ptt);}
     void clamp(){
         Rect b=wm.getCurrentWindowMetrics().getBounds();
         layout.x=Math.max(0,Math.min(layout.x,b.width()-panel.getWidth()));
@@ -24,12 +32,12 @@ final class FloatingTalk {
             if(panel!=null){wm.removeViewImmediate(panel);panel=null;ride.release("float");}
             return;
         }
-        if(panel!=null)return;
+        if(panel!=null){updateIcon();return;}
         panel=new LinearLayout(ride);panel.setGravity(Gravity.CENTER_VERTICAL);panel.setBackgroundColor(0xef202124);
         TextView grip=new TextView(ride);grip.setText(" ⠿ ");grip.setTextColor(-1);grip.setTextSize(24);
         grip.setContentDescription("Düğmeyi sürükle");panel.addView(grip,dp(40),dp(52));
-        key=new Button(ride);key.setText("Bas konuş");key.setAllCaps(false);key.setTextColor(0xff131313);key.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xffffb21a));
-        panel.addView(key,dp(106),dp(52));
+        key=new ImageButton(ride);key.setPadding(0,0,0,0);key.setBackgroundColor(0);
+        panel.addView(key,dp(56),dp(56));updateIcon();
         layout=new WindowManager.LayoutParams(-2,-2,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT);
         layout.gravity=Gravity.TOP|Gravity.LEFT;
         layout.x=ride.getSharedPreferences("ptt",0).getInt("x",dp(8));
@@ -45,7 +53,8 @@ final class FloatingTalk {
                 }return true;
             }
         });
-        key.setOnTouchListener((v,e)->ride.touch(e,"float"));
+        key.setOnTouchListener((v,e)->Ride.ptt && ride.touch(e,"float"));
+        key.setOnClickListener(v->{if(!Ride.ptt)ride.toggleMic();});
         try{wm.addView(panel,layout);panel.post(()->{if(panel!=null){clamp();wm.updateViewLayout(panel,layout);}});}
         catch(RuntimeException e){panel=null;}
     }
