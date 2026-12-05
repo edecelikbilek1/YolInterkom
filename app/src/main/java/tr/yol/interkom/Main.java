@@ -1,63 +1,97 @@
 package tr.yol.interkom;
 
 import android.Manifest;
-import android.app.Activity;
+import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.*;
+import android.provider.Settings;
+import android.text.InputFilter;
+import android.view.*;
 import android.widget.*;
-import java.net.URI;
+import java.util.ArrayList;
 
 public class Main extends Activity {
-    EditText host, room;
-    TextView status;
-    Button join, leave;
-    Handler handler = new Handler(Looper.getMainLooper());
-    final Runnable refresh = new Runnable() {
-        public void run() {
-            status.setText(Ride.status);
-            join.setEnabled(!Ride.running);
-            leave.setEnabled(Ride.running);
-            handler.postDelayed(this, 400);
+    static final int BG=0xff101214, GOLD=0xffffb21a, WHITE=0xfff8f8f8;
+    final Handler timer=new Handler(Looper.getMainLooper());
+    LinearLayout page, entry, room, people;
+    EditText name;
+    TextView state, count;
+    Button mic;
+    String lastRoster;
+    int dp(int value){return Math.round(getResources().getDisplayMetrics().density*value);}
+    GradientDrawable fill(int color){
+        GradientDrawable bg=new GradientDrawable(); bg.setColor(color); bg.setCornerRadius(dp(14)); return bg;
+    }
+    LinearLayout column(){LinearLayout l=new LinearLayout(this); l.setOrientation(1); return l;}
+    TextView label(LinearLayout parent,String text,int size){
+        TextView v=new TextView(this); v.setTextColor(WHITE); v.setTextSize(size); v.setText(text);
+        v.setPadding(0,dp(8),0,dp(8)); parent.addView(v); return v;
+    }
+    Button button(LinearLayout parent,String title,boolean accent){
+        Button b=new Button(this); b.setText(title); b.setAllCaps(false); b.setTextSize(20);
+        b.setTextColor(accent?BG:WHITE); b.setBackground(fill(accent?GOLD:0xff313439));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(60)); lp.topMargin=dp(12);
+        parent.addView(b,lp); return b;
+    }
+    public void onCreate(Bundle saved){
+        super.onCreate(saved);
+        getWindow().setStatusBarColor(BG); getWindow().setNavigationBarColor(BG);
+        ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true); scroll.setBackgroundColor(BG);
+        scroll.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets b=i.getInsets(WindowInsets.Type.systemBars());
+            v.setPadding(b.left,b.top,b.right,b.bottom);return i;});
+        setContentView(scroll); page=column(); scroll.addView(page); page.setGravity(Gravity.CENTER_VERTICAL);
+        page.setPadding(dp(24),dp(20),dp(24),dp(20)); page.setFocusableInTouchMode(true);
+        LinearLayout brand=new LinearLayout(this); brand.setGravity(Gravity.CENTER_VERTICAL); page.addView(brand);
+        ImageView icon=new ImageView(this); icon.setImageResource(getApplicationInfo().icon); brand.addView(icon,dp(66),dp(66));
+        label(brand," YolInterkom",31).setTypeface(null,Typeface.BOLD);
+        entry=column(); page.addView(entry); label(entry,"Kullanıcı adı",18);
+        name=new EditText(this); name.setSingleLine(true); name.setTextSize(22); name.setTextColor(WHITE);
+        name.setBackground(fill(0xff292c30)); name.setPadding(dp(14),dp(10),dp(14),dp(10));
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(24)});
+        name.setText(getPreferences(0).getString("name","")); entry.addView(name);
+        button(entry,"Odaya gir",true).setOnClickListener(v->join(true));
+        room=column(); page.addView(room); label(room,"Sürüş odası",28); count=label(room,"",18);
+        people=column(); room.addView(people);
+        mic=button(room,"Mikrofonu kapat",true); mic.setOnClickListener(v->Ride.muted=!Ride.muted);
+        button(room,"Odadan çık",false).setOnClickListener(v->stopService(new Intent(this,Ride.class)));
+        state=label(page,"",16);
+    }
+    void join(boolean ask){
+        String n=name.getText().toString().trim();
+        if(n.isEmpty()){name.setError("Odaya girmek için adını yaz.");return;}
+        if(ask){
+            ArrayList<String> perms=new ArrayList<>();
+            for(String p:new String[]{Manifest.permission.RECORD_AUDIO,Manifest.permission.READ_PHONE_STATE,
+                    Manifest.permission.BLUETOOTH_CONNECT})
+                if(checkSelfPermission(p)!=PackageManager.PERMISSION_GRANTED) perms.add(p);
+            if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=0)
+                perms.add(Manifest.permission.POST_NOTIFICATIONS);
+            if(!perms.isEmpty()){requestPermissions(perms.toArray(new String[0]),1);return;}
         }
-    };
-    public void onCreate(Bundle state) {
-        super.onCreate(state);
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(1);
-        layout.setPadding(40, 96, 40, 40);
-        setContentView(layout);
-        TextView title = new TextView(this);
-        title.setText("Yol İnterkom"); title.setTextSize(32); layout.addView(title);
-        host = new EditText(this); host.setSingleLine(); host.setHint("Sunucu adresi (wss://…)"); layout.addView(host);
-        host.setText(getPreferences(0).getString("host",""));
-        room = new EditText(this); room.setSingleLine(); room.setInputType(129); room.setHint("Özel oda anahtarı"); layout.addView(room);
-        join = new Button(this); join.setText("Sürüşe katıl"); layout.addView(join);
-        leave = new Button(this); leave.setText("Odadan ayrıl"); layout.addView(leave);
-        status = new TextView(this); layout.addView(status);
-        join.setOnClickListener(v -> connect());
-        leave.setOnClickListener(v -> stopService(new Intent(this, Ride.class)));
-    }
-    void connect() {
-        String server = host.getText().toString().trim();
-        try {
-            URI uri = URI.create(server);
-            if (!"wss".equals(uri.getScheme()) || uri.getHost()==null || uri.getUserInfo()!=null) throw new IllegalArgumentException();
-        } catch (Exception e) { host.setError("wss:// ile başlayan sunucu adresini gir."); return; }
-        String key = room.getText().toString().trim();
-        if (!key.matches("[A-Za-z0-9_-]{16,128}")) { room.setError("Sunucudaki 16–128 karakterlik oda anahtarını gir."); return; }
-        String[] perms = {Manifest.permission.RECORD_AUDIO,Manifest.permission.BLUETOOTH_CONNECT};
-        for (String perm: perms) if (checkSelfPermission(perm)!=PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(perms,1); return;
+        if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=0 || checkSelfPermission(Manifest.permission.READ_PHONE_STATE)!=0){
+            Ride.status="Mikrofon ve aramalarda sesi durdurmak için telefon iznini aç."; return;
         }
-        getPreferences(0).edit().putString("host",server).apply();
-        startForegroundService(new Intent(this,Ride.class).putExtra("host",server).putExtra("key",key));
+        getPreferences(0).edit().putString("name",n).apply();
+        startForegroundService(new Intent(this,Ride.class).putExtra("name",n));
+        if(!Settings.canDrawOverlays(this) && !getPreferences(0).getBoolean("overlayAsked",false)){
+            getPreferences(0).edit().putBoolean("overlayAsked",true).apply();
+            new AlertDialog.Builder(this).setMessage("Navigasyon açıkken konuşanın adını görmek için balon iznini aç.")
+              .setPositiveButton("İzni aç",(d,w)->startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                  Uri.parse("package:"+getPackageName())))).setNegativeButton("Şimdi değil",null).show();
+        }
     }
-    public void onRequestPermissionsResult(int code,String[] perms,int[] results) {
-        super.onRequestPermissionsResult(code,perms,results);
-        if(code==1 && results.length==2 && results[0]==0 && results[1]==0) connect();
-        else Ride.status="Katılmak için mikrofon ve yakındaki cihaz izinlerini aç.";
-    }
-    protected void onResume(){ super.onResume(); handler.post(refresh); }
-    protected void onPause(){ handler.removeCallbacks(refresh); super.onPause(); }
+    public void onRequestPermissionsResult(int code,String[] p,int[] r){super.onRequestPermissionsResult(code,p,r);if(code==1)join(false);}
+    final Runnable refresh=new Runnable(){public void run(){
+        entry.setVisibility(Ride.running?View.GONE:View.VISIBLE); room.setVisibility(Ride.running?View.VISIBLE:View.GONE);
+        state.setText(Ride.status); count.setText(Ride.names.length+" / 15");
+        String key=java.util.Arrays.toString(Ride.names)+Ride.speaker;
+        if(!key.equals(lastRoster)){people.removeAllViews();for(String n:Ride.names)label(people,n+(n.equals(Ride.speaker)?"   •   Konuşuyor":""),20);lastRoster=key;}
+        mic.setText(Ride.muted?"Mikrofonu aç":"Mikrofonu kapat");timer.postDelayed(this,250);
+    }};
+    protected void onResume(){super.onResume();Ride.visible=true;timer.post(refresh);}
+    protected void onPause(){Ride.visible=false;timer.removeCallbacks(refresh);super.onPause();}
 }

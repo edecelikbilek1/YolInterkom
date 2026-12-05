@@ -4,6 +4,8 @@ import os
 import re
 import struct
 from http import HTTPStatus
+from urllib.parse import urlsplit
+import room
 
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
@@ -13,6 +15,8 @@ members = {}
 
 
 def authorize(connection, request):
+    if urlsplit(request.path).path == "/v2/ride":
+        return None
     token = os.environ["ROOM_KEY"]
     credentials = request.headers.get_all("Authorization")
     if len(credentials) != 1 or not hmac.compare_digest(
@@ -30,6 +34,8 @@ async def counts():
 
 
 async def handle(peer):
+    if urlsplit(peer.request.path).path == "/v2/ride":
+        return await room.join(peer)
     if len(members) >= 3:
         await peer.close(1008, "Room full")
         return
@@ -83,9 +89,9 @@ async def relay():
 async def main():
     if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", os.environ.get("ROOM_KEY", "")):
         raise SystemExit("Set ROOM_KEY to a 16–128 character private key")
-    async with serve(handle, os.getenv("BIND", "127.0.0.1"), 8765,
-                     process_request=authorize, max_size=FRAME.size, compression=None):
-        await relay()
+    async with serve(handle, os.getenv("BIND", "127.0.0.1"), int(os.getenv("PORT", "8765")),
+                     process_request=authorize, max_size=room.FRAME.size, compression=None):
+        await asyncio.gather(relay(), room.relay())
 
 
 if __name__ == "__main__":
